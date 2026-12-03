@@ -1,10 +1,11 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   X, Plus, Trash2, Layers, Sliders, Sparkles, Clock, Palette,
-  Eye, Camera
+  Move, Camera
 } from 'lucide-react';
 import api from '../../../services/api';
 import ImageUploadZone from './ImageUploadZone';
+import PrintAreaEditor, { FRAME } from './PrintAreaEditor';
 import { AreaMaskPanel, ColorPhotosTab, type ColorImage, type MaskStatus } from './MaskAndColorPhotos';
 
 const HEX_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
@@ -77,6 +78,26 @@ const PRINT_TECHNIQUES = [
   { id: 'SUBLIMATION', name: 'In chuyển nhiệt (Sublimation)', desc: 'In toàn thân AOP trên vải polyester, gốm sứ' }
 ];
 
+const APPAREL_SIZES = ['S', 'M', 'L', 'XL'];
+
+// "Xanh Rêu" -> "XANHREU": bỏ dấu tiếng Việt để SKU chỉ còn A-Z0-9
+const skuPart = (s: string) =>
+  s.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/đ/gi, 'D').toUpperCase().replace(/[^A-Z0-9 ]/g, ' ').trim();
+
+// Mã màu trong SKU: nhiều chữ lấy chữ cái đầu ("Xanh Navy" -> XN), một chữ lấy 3 ký tự đầu ("Trắng" -> TRA)
+const colorCode = (name: string) => {
+  const words = skuPart(name).split(/\s+/).filter(Boolean);
+  if (!words.length) return 'CLR';
+  return words.length > 1 ? words.map(w => w[0]).join('').slice(0, 4) : words[0].slice(0, 3);
+};
+
+const uniqueSku = (base: string, taken: Set<string>) => {
+  let sku = base;
+  for (let n = 2; taken.has(sku); n++) sku = `${base}-${n}`;
+  taken.add(sku);
+  return sku;
+};
+
 const PRESET_COLORS = [
   { name: 'Trắng', hex: '#FFFFFF' },
   { name: 'Đen', hex: '#111827' },
@@ -134,21 +155,68 @@ export default function BlankFormModal({ blank, onClose, onSaved }: Props) {
       return next;
     }));
 
-  const addPresetSizes = (colorName: string, colorHex: string, baseCost = 85000) => {
-    const sizes = ['S', 'M', 'L', 'XL', '2XL'];
-    const prefix = (title.split(' ')[0] || 'BLANK').toUpperCase().replace(/[^A-Z0-9]/g, '');
-    const newVars: Variation[] = sizes.map(s => ({
-      sku: `${prefix}-${colorName.slice(0, 3).toUpperCase()}-${s}`,
-      color: colorName,
-      color_hex: colorHex,
-      size: s,
-      material: variations[0]?.material || '100% Cotton 220gsm',
-      weight_gram: s === '2XL' ? 260 : 220,
-      base_cost: s === '2XL' ? baseCost + 5000 : baseCost,
-      in_stock: true
-    }));
-    setVariations(prev => [...prev, ...newVars]);
+  const isApparel = category === 'Thời trang';
+  const [customColorName, setCustomColorName] = useState('');
+  const [customColorHex, setCustomColorHex] = useState('#EC4899');
+
+  // Thêm 1 màu: ưu tiên lấy lại bộ size + giá đã khai báo trên phôi; chỉ dùng bộ size mặc định khi phôi chưa có size chuẩn.
+  const templateSizes = useMemo(() => {
+    if (!isApparel) return [''];
+    const distinct = Array.from(new Set(variations.map(v => (v.size || '').trim()).filter(Boolean)));
+    if (blank?._id && distinct.length > 0) return distinct;
+    // Khi tạo mới, giữ nguyên nếu xưởng đã thêm/sửa từ 2 size khác nhau trở lên ngoài cặp khởi tạo hoặc bất kỳ bộ size tuỳ chỉnh nào
+    const firstColor = (variations[0]?.color || '').trim().toLowerCase();
+    const firstColorSizes = variations
+      .filter(v => (v.color || '').trim().toLowerCase() === firstColor && (v.size || '').trim())
+      .map(v => (v.size || '').trim());
+    if (firstColorSizes.length > 1) return Array.from(new Set(firstColorSizes));
+    if (distinct.length > 2) return distinct;
+    return APPAREL_SIZES;
+  }, [isApparel, variations, blank?._id]);
+
+  const addColor = (colorName: string, colorHex: string) => {
+    const name = colorName.trim();
+    const prefix = skuPart(title).split(/\s+/)[0] || 'BLANK';
+    setVariations(prev => {
+      const sameColor = prev.filter(v => (v.color || '').trim().toLowerCase() === name.toLowerCase());
+      const hasSize = (s: string) => sameColor.some(v => (v.size || '').trim().toUpperCase() === s.toUpperCase());
+      const taken = new Set(prev.map(v => v.sku));
+      const fallbackCost = prev[0]?.base_cost || 85000;
+      const fallbackWeight = prev[0]?.weight_gram || 220;
+      const fallbackMaterial = prev[0]?.material || '100% Cotton 220gsm';
+      const sizes = templateSizes;
+      const added: Variation[] = sizes.filter(s => !hasSize(s)).map(s => {
+        const ref = prev.find(v => (v.size || '').trim().toUpperCase() === s.toUpperCase());
+        return {
+          sku: uniqueSku([prefix, colorCode(name), s].filter(Boolean).join('-'), taken),
+          color: name,
+          color_hex: colorHex.toUpperCase(),
+          size: s,
+          material: ref?.material || fallbackMaterial,
+          weight_gram: ref?.weight_gram ?? (s === '2XL' ? 260 : fallbackWeight),
+          base_cost: ref?.base_cost ?? fallbackCost,
+          in_stock: true
+        };
+      });
+      return [...prev, ...added];
+    });
   };
+
+  const addCustomColor = () => {
+    if (!customColorName.trim()) { setError('Nhập tên màu muốn thêm (VD: Hồng pastel).'); return; }
+    if (!HEX_RE.test(customColorHex)) { setError('Mã màu cần dạng #RRGGBB.'); return; }
+    setError('');
+    addColor(customColorName, customColorHex);
+    setCustomColorName('');
+  };
+
+  // Dòng mới chép màu/chất liệu/giá của dòng cuối để không bị mặc định thành "Trắng"
+  const addVariationRow = () => setVariations(prev => {
+    const last = prev[prev.length - 1];
+    const base = last ? { ...last, size: '' } : emptyVar();
+    const taken = new Set(prev.map(v => v.sku));
+    return [...prev, { ...base, sku: uniqueSku(`${skuPart(title).split(/\s+/)[0] || 'BLANK'}-${colorCode(base.color || '')}-NEW`, taken), in_stock: true }];
+  });
 
   const applyBulkPrice = () => {
     const priceNum = Number(bulkPrice);
@@ -221,12 +289,24 @@ export default function BlankFormModal({ blank, onClose, onSaved }: Props) {
       setActiveTab('variants');
       return;
     }
-    // Màu trắng/kem cùng mã với màu khác thường là quên chọn màu
-    const hexByColor = new Map<string, string>();
-    for (const v of variations) if (v.color?.trim()) hexByColor.set(v.color.trim(), (v.color_hex || '').toUpperCase());
-    const hexes = [...hexByColor.values()];
-    if (hexes.length > 1 && new Set(hexes).size === 1) {
-      setError('Các màu khác nhau đang dùng chung một mã màu. Hãy chọn đúng mã màu cho từng màu.');
+    // Hai tên màu khác nhau mà cùng mã HEX thường là quên chọn màu (mockup sẽ ra giống hệt nhau)
+    const colorByHex = new Map<string, string>();
+    for (const v of variations) {
+      const name = v.color?.trim();
+      if (!name) continue;
+      const hex = (v.color_hex || '').toUpperCase();
+      const other = colorByHex.get(hex);
+      if (other && other.toLowerCase() !== name.toLowerCase()) {
+        setError(`Màu "${other}" và "${name}" đang cùng mã ${hex}. Bấm ô màu cạnh tên để chọn đúng màu cho "${name}".`);
+        setActiveTab('variants');
+        return;
+      }
+      colorByHex.set(hex, name);
+    }
+    const skuSeen = new Set<string>();
+    const dupSku = variations.find(v => { const s = v.sku.trim().toUpperCase(); if (skuSeen.has(s)) return true; skuSeen.add(s); return false; });
+    if (dupSku) {
+      setError(`Mã SKU "${dupSku.sku}" bị trùng. Mỗi biến thể cần một SKU riêng.`);
       setActiveTab('variants');
       return;
     }
@@ -267,6 +347,8 @@ export default function BlankFormModal({ blank, onClose, onSaved }: Props) {
   };
 
   const currentArea = printAreas[selectedAreaIdx] || printAreas[0];
+  const TAB_ORDER = ['info', 'areas', 'variants', 'photos'] as const;
+  const nextTab = TAB_ORDER[TAB_ORDER.indexOf(activeTab) + 1];
 
   return (
     <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center z-50 p-3 sm:p-5" onClick={onClose}>
@@ -559,8 +641,8 @@ export default function BlankFormModal({ blank, onClose, onSaved }: Props) {
 
               {/* Current Print Area Editor */}
               {currentArea && (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-5 p-4 rounded-xl border border-slate-200 bg-slate-50/50">
-                  {/* Left: Inputs */}
+                <div className="grid grid-cols-1 lg:grid-cols-[330px_1fr] gap-5 p-4 rounded-xl border border-slate-200 bg-slate-50/50">
+                  {/* Left: Metadata & Upload */}
                   <div className="space-y-3">
                     <div className="grid grid-cols-2 gap-2">
                       <div>
@@ -624,12 +706,32 @@ export default function BlankFormModal({ blank, onClose, onSaved }: Props) {
                       </div>
                     </div>
 
-                    {/* Vùng in pixel */}
-                    <div className="p-3 bg-white rounded-lg border border-slate-200">
-                      <span className="text-[11px] font-semibold text-slate-700 block mb-2">
-                        Tọa độ khung in trên ảnh (px):
-                      </span>
-                      <div className="grid grid-cols-4 gap-2">
+                    {/* Upload Mockup riêng cho mặt in này */}
+                    <div>
+                      <ImageUploadZone
+                        value={currentArea.image || ''}
+                        onChange={url => setArea(selectedAreaIdx, 'image', url)}
+                        label={`Ảnh phôi riêng cho "${currentArea.label || currentArea.key}" (để trống sẽ dùng ảnh phôi chính)`}
+                        previewHeightClass="h-28"
+                      />
+                    </div>
+
+                    <AreaMaskPanel
+                      imageUrl={currentArea.image || defaultImage}
+                      maskImage={currentArea.mask_image}
+                      maskStatus={currentArea.mask_status}
+                      onChange={patch => setPrintAreas(prev => prev.map((x, idx) => idx === selectedAreaIdx ? { ...x, ...patch } : x))}
+                    />
+
+                    {/* Tọa độ pixel thu gọn để không phải nhập tay; chỉ mở khi cần chỉnh chính xác từng px */}
+                    <details className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+                      <summary className="cursor-pointer select-none text-[11px] font-medium text-slate-600 flex items-center justify-between">
+                        <span>Thông số pixel (nâng cao)</span>
+                        <span className="font-mono text-[10px] text-slate-400">
+                          {currentArea.x}, {currentArea.y} · {currentArea.width}×{currentArea.height}px
+                        </span>
+                      </summary>
+                      <div className="grid grid-cols-4 gap-2 pt-2.5 mt-2 border-t border-slate-100">
                         <div>
                           <label className="text-[10px] text-slate-400 block mb-0.5">Tọa độ X</label>
                           <input
@@ -667,56 +769,72 @@ export default function BlankFormModal({ blank, onClose, onSaved }: Props) {
                           />
                         </div>
                       </div>
-                    </div>
-
-                    {/* Upload Mockup riêng cho mặt in này */}
-                    <div>
-                      <ImageUploadZone
-                        value={currentArea.image || ''}
-                        onChange={url => setArea(selectedAreaIdx, 'image', url)}
-                        label={`Ảnh phôi riêng cho "${currentArea.label || currentArea.key}" (để trống sẽ dùng ảnh phôi chính)`}
-                        previewHeightClass="h-28"
-                      />
-                    </div>
-
-                    <AreaMaskPanel
-                      imageUrl={currentArea.image || defaultImage}
-                      maskImage={currentArea.mask_image}
-                      maskStatus={currentArea.mask_status}
-                      onChange={patch => setPrintAreas(prev => prev.map((x, idx) => idx === selectedAreaIdx ? { ...x, ...patch } : x))}
-                    />
+                    </details>
                   </div>
 
-                  {/* Right: Live Bounding Box Visualizer */}
+                  {/* Right: Interactive Drag & Drop Canvas */}
                   <div className="flex flex-col items-center justify-center bg-white rounded-xl border border-slate-200 p-4">
-                    <span className="text-xs font-semibold text-slate-600 mb-2 flex items-center gap-1">
-                      <Eye className="w-3.5 h-3.5 text-violet-600" />
-                      Mô phỏng vị trí khung in trên mockup
-                    </span>
-                    <div className="relative w-64 h-64 rounded-xl border border-dashed border-slate-300 bg-slate-50 flex items-center justify-center overflow-hidden shadow-inner">
-                      <img
-                        src={currentArea.image || defaultImage || '/placeholder.png'}
-                        alt="Mockup view"
-                        className="w-full h-full object-contain pointer-events-none"
-                        onError={(e: any) => { e.currentTarget.style.opacity = '0.2'; }}
-                      />
-                      {/* Bounding Box overlay */}
-                      <div
-                        className="absolute border-2 border-violet-500 bg-violet-500/20 rounded flex items-center justify-center text-[10px] font-bold text-violet-900 pointer-events-none transition-all shadow-xs"
-                        style={{
-                          left: `${Math.max(5, Math.min(85, (currentArea.x / 800) * 100))}%`,
-                          top: `${Math.max(5, Math.min(85, (currentArea.y / 800) * 100))}%`,
-                          width: `${Math.max(10, Math.min(90, (currentArea.width / 800) * 100))}%`,
-                          height: `${Math.max(10, Math.min(90, (currentArea.height / 800) * 100))}%`,
-                        }}
-                      >
-                        <span className="bg-white/90 px-1 py-0.5 rounded shadow-xs text-[9px] border border-violet-200">
-                          {currentArea.key}
-                        </span>
-                      </div>
+                    <div className="w-full max-w-[420px] flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                      <span className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                        <Move className="w-3.5 h-3.5 text-violet-600" />
+                        Kéo thả để đặt & đổi cỡ vùng in
+                      </span>
+                      <span className="text-[10px] font-mono text-slate-400">
+                        {currentArea.width}×{currentArea.height}px
+                      </span>
                     </div>
+
+                    <div className="w-full max-w-[420px]">
+                      <PrintAreaEditor
+                        image={currentArea.image || defaultImage}
+                        box={{ x: currentArea.x, y: currentArea.y, width: currentArea.width, height: currentArea.height }}
+                        label={currentArea.physical_width_cm && currentArea.physical_height_cm
+                          ? `${currentArea.label || currentArea.key} · ${currentArea.physical_width_cm}×${currentArea.physical_height_cm} cm`
+                          : (currentArea.label || currentArea.key)}
+                        onChange={b => setPrintAreas(prev => prev.map((x, idx) => idx === selectedAreaIdx ? { ...x, ...b } : x))}
+                      />
+                    </div>
+
+                    <div className="w-full max-w-[420px] flex flex-wrap items-center justify-center gap-1.5 mt-3">
+                      <button
+                        type="button"
+                        onClick={() => setArea(selectedAreaIdx, 'x', Math.round((FRAME - currentArea.width) / 2))}
+                        className="px-2.5 py-1 rounded-md border border-slate-200 bg-slate-50 hover:bg-violet-50 hover:border-violet-300 hover:text-violet-700 text-[11px] font-medium text-slate-600 transition-colors cursor-pointer"
+                      >
+                        Căn giữa ngang
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setArea(selectedAreaIdx, 'y', Math.round((FRAME - currentArea.height) / 2))}
+                        className="px-2.5 py-1 rounded-md border border-slate-200 bg-slate-50 hover:bg-violet-50 hover:border-violet-300 hover:text-violet-700 text-[11px] font-medium text-slate-600 transition-colors cursor-pointer"
+                      >
+                        Căn giữa dọc
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPrintAreas(prev => prev.map((x, idx) => idx === selectedAreaIdx ? { ...x, x: 240, y: 190, width: 320, height: 410 } : x))}
+                        className="px-2.5 py-1 rounded-md border border-slate-200 bg-slate-50 hover:bg-violet-50 hover:border-violet-300 hover:text-violet-700 text-[11px] font-medium text-slate-600 transition-colors cursor-pointer"
+                      >
+                        Giữa áo
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPrintAreas(prev => prev.map((x, idx) => idx === selectedAreaIdx ? { ...x, x: 450, y: 225, width: 115, height: 115 } : x))}
+                        className="px-2.5 py-1 rounded-md border border-slate-200 bg-slate-50 hover:bg-violet-50 hover:border-violet-300 hover:text-violet-700 text-[11px] font-medium text-slate-600 transition-colors cursor-pointer"
+                      >
+                        Ngực trái
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPrintAreas(prev => prev.map((x, idx) => idx === selectedAreaIdx ? { ...x, x: 80, y: 80, width: 640, height: 640 } : x))}
+                        className="px-2.5 py-1 rounded-md border border-slate-200 bg-slate-50 hover:bg-violet-50 hover:border-violet-300 hover:text-violet-700 text-[11px] font-medium text-slate-600 transition-colors cursor-pointer"
+                      >
+                        Toàn khung
+                      </button>
+                    </div>
+
                     <p className="text-[11px] text-slate-400 mt-2 text-center">
-                      Khung tím viền đứt là khu vực Seller có thể chèn hình in canvas trên VietCraft.
+                      Kéo khung để di chuyển, kéo 4 góc/4 cạnh để đổi cỡ, hoặc kéo trực tiếp trên ảnh để vẽ vùng mới (hỗ trợ phím mũi tên để vi chỉnh).
                     </p>
                   </div>
                 </div>
@@ -745,7 +863,9 @@ export default function BlankFormModal({ blank, onClose, onSaved }: Props) {
                     Thêm nhanh bộ kích thước chuẩn (Quick Presets)
                   </span>
                   <p className="text-[11px] text-violet-700/80">
-                    Bấm để tự động sinh 5 size (S, M, L, XL, 2XL) kèm mã màu tương ứng:
+                    {isApparel
+                      ? `Bấm một màu để sinh theo bộ size (${templateSizes.join(', ')}) và giá phôi hiện có:`
+                      : 'Bấm một màu để thêm 1 biến thể kèm mã màu:'}
                   </p>
                 </div>
                 <div className="flex items-center gap-1.5 flex-wrap">
@@ -753,13 +873,44 @@ export default function BlankFormModal({ blank, onClose, onSaved }: Props) {
                     <button
                       key={c.name}
                       type="button"
-                      onClick={() => addPresetSizes(c.name, c.hex)}
+                      onClick={() => addColor(c.name, c.hex)}
                       className="px-2.5 py-1 bg-white hover:bg-violet-100 border border-violet-200 rounded-lg text-xs font-semibold text-slate-700 flex items-center gap-1.5 shadow-xs transition-colors"
                     >
                       <span className="w-3 h-3 rounded-full border border-slate-300 shrink-0" style={{ backgroundColor: c.hex }} />
                       + {c.name}
                     </button>
                   ))}
+                </div>
+                {/* Màu riêng của xưởng: tên + mã màu tuỳ ý */}
+                <div className="w-full flex items-center gap-1.5 flex-wrap pt-2.5 border-t border-violet-100">
+                  <span className="text-[11px] font-semibold text-violet-950">Màu khác:</span>
+                  <input
+                    type="color"
+                    className="w-7 h-7 rounded border border-violet-200 cursor-pointer p-0 shrink-0"
+                    value={HEX_RE.test(customColorHex) && customColorHex.length === 7 ? customColorHex : '#000000'}
+                    onChange={e => setCustomColorHex(e.target.value.toUpperCase())}
+                    title="Chọn mã màu"
+                  />
+                  <input
+                    className="w-24 px-2 py-1 border border-violet-200 rounded-lg text-xs font-mono uppercase"
+                    value={customColorHex}
+                    onChange={e => setCustomColorHex(e.target.value.trim())}
+                    placeholder="#EC4899"
+                  />
+                  <input
+                    className="flex-1 min-w-40 px-2 py-1 border border-violet-200 rounded-lg text-xs"
+                    value={customColorName}
+                    onChange={e => setCustomColorName(e.target.value)}
+                    onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addCustomColor(); } }}
+                    placeholder="Tên màu, VD: Hồng pastel, Vàng mù tạt..."
+                  />
+                  <button
+                    type="button"
+                    onClick={addCustomColor}
+                    className="px-2.5 py-1 bg-violet-600 hover:bg-violet-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Thêm màu
+                  </button>
                 </div>
               </div>
 
@@ -784,7 +935,7 @@ export default function BlankFormModal({ blank, onClose, onSaved }: Props) {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setVariations(p => [...p, emptyVar()])}
+                  onClick={addVariationRow}
                   className="text-violet-600 text-xs font-semibold flex items-center gap-1 hover:underline"
                 >
                   <Plus className="w-3.5 h-3.5" /> Thêm dòng biến thể
@@ -919,24 +1070,24 @@ export default function BlankFormModal({ blank, onClose, onSaved }: Props) {
             >
               Hủy
             </button>
-            {activeTab !== 'variants' ? (
+            {nextTab && (
               <button
                 type="button"
-                onClick={() => setActiveTab(activeTab === 'info' ? 'areas' : 'variants')}
-                className="px-4 py-2 text-xs font-semibold rounded-xl bg-violet-600 hover:bg-violet-700 text-white shadow-xs transition-colors flex items-center gap-1"
+                onClick={() => setActiveTab(nextTab)}
+                className="px-4 py-2 text-xs font-semibold rounded-xl border border-violet-300 text-violet-700 hover:bg-violet-50 transition-colors flex items-center gap-1"
               >
                 Tiếp tục
               </button>
-            ) : (
-              <button
-                type="button"
-                onClick={submit}
-                disabled={saving}
-                className="px-5 py-2 text-xs font-semibold rounded-xl bg-violet-600 hover:bg-violet-700 text-white shadow-xs disabled:opacity-50 transition-colors flex items-center gap-1.5"
-              >
-                {saving ? 'Đang lưu...' : (blank ? 'Cập nhật phôi' : 'Lưu & Khai báo phôi')}
-              </button>
             )}
+            {/* Lưu được ở mọi bước: thiếu gì submit() sẽ báo lỗi và chuyển tới đúng tab */}
+            <button
+              type="button"
+              onClick={submit}
+              disabled={saving}
+              className="px-5 py-2 text-xs font-semibold rounded-xl bg-violet-600 hover:bg-violet-700 text-white shadow-xs disabled:opacity-50 transition-colors flex items-center gap-1.5"
+            >
+              {saving ? 'Đang lưu...' : (blank ? 'Cập nhật phôi' : 'Lưu & Khai báo phôi')}
+            </button>
           </div>
         </div>
       </div>
