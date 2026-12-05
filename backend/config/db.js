@@ -15,6 +15,7 @@ async function connectDB() {
       // ignore
     }
     await mongoose.connect(mongoUri, {
+      dbName: process.env.MONGO_DB_NAME || 'printing',
       serverSelectionTimeoutMS: 10000,
       connectTimeoutMS: 10000
     });
