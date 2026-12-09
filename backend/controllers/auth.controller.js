@@ -1,5 +1,6 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/user.model');
+const { verifyPassword, passwordPolicyError, maskEmail } = require('../utils/security');
 const googleClientId = process.env.GOOGLE_CLIENT_ID;
 const jwtSecret = process.env.JWT_SECRET;
 
@@ -21,7 +22,7 @@ class AuthController {
 
       // Verify token with Google
       const fetch = await getFetch();
-      const googleVerifyUrl = `https://oauth2.googleapis.com/tokeninfo?id_token=${id_token}`;
+      const googleVerifyUrl = `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(String(id_token))}`;
       const response = await fetch(googleVerifyUrl);
       
       if (!response.ok) {
@@ -31,7 +32,7 @@ class AuthController {
       const payload = await response.json();
 
       // Check if aud matches our Google Client ID
-      if (payload.aud !== googleClientId) {
+      if (!googleClientId || payload.aud !== googleClientId) {
         return res.status(400).json({ error: 'Token Audience không khớp với Google Client ID của ứng dụng.' });
       }
 
@@ -39,9 +40,15 @@ class AuthController {
       if (!email) {
         return res.status(400).json({ error: 'Không lấy được địa chỉ email từ tài khoản Google.' });
       }
+      if (payload.email_verified !== true && payload.email_verified !== 'true') {
+        return res.status(400).json({ error: 'Email Google chưa được xác minh.' });
+      }
 
       // Find or create user
-      let user = await User.findOne({ email });
+      let user = await User.findOne({ email: String(email).toLowerCase() });
+      if (user && user.google_id && user.google_id !== google_id) {
+        return res.status(403).json({ error: 'Tài khoản này đã liên kết với một tài khoản Google khác.' });
+      }
       if (!user) {
         const effectiveRole = (requestedRole === 'SELLER') ? 'SELLER' : 'PRINTER';
 
@@ -53,7 +60,7 @@ class AuthController {
           workshop_name: effectiveRole === 'PRINTER' ? (workshop_name || `${name || email.split('@')[0]} Workshop`) : undefined,
           google_id
         });
-        console.log(`[USER REGISTRATION - GOOGLE] Created new user: ${email} with role: ${effectiveRole}`);
+        console.log(`[USER REGISTRATION - GOOGLE] Created new user ${user._id} (${maskEmail(email)}) with role: ${effectiveRole}`);
       } else {
         // Update user name/avatar if they changed in Google
         let updated = false;
@@ -91,6 +98,7 @@ class AuthController {
     }
   }
 
+  // Chỉ được gắn route khi ENABLE_DEV_LOGIN=1 và NODE_ENV khác production (xem routes/auth.routes.js).
   static async devLogin(req, res) {
     try {
       const { role } = req.body;
@@ -113,7 +121,6 @@ class AuthController {
           name,
           role: effectiveRole,
           workshop_name,
-          password: 'password123',
           avatar: '',
           google_id: 'dev_mock_id'
         });
@@ -152,12 +159,21 @@ class AuthController {
         return res.status(400).json({ error: 'Vui lòng điền đầy đủ họ tên, email và mật khẩu.' });
       }
 
-      const existingUser = await User.findOne({ email: email.toLowerCase().trim() });
-      if (existingUser) {
-        return res.status(400).json({ error: 'Địa chỉ email này đã được đăng ký.' });
+      if (typeof email !== 'string' || typeof password !== 'string' || typeof name !== 'string') {
+        return res.status(400).json({ error: 'Dữ liệu không hợp lệ.' });
+      }
+      const policyError = passwordPolicyError(password);
+      if (policyError) {
+        return res.status(400).json({ error: policyError });
       }
 
-      const userRole = (role === 'SELLER') ? 'SELLER' : 'PRINTER';
+      const existingUser = await User.findOne({ email: email.toLowerCase().trim() });
+      if (existingUser) {
+        return res.status(400).json({ error: 'Không thể đăng ký với email này. Nếu đây là email của bạn, hãy đăng nhập.' });
+      }
+
+      // Chỉ được tự chọn SELLER hoặc PRINTER (xưởng in); mặc định SELLER. ADMIN/OPERATOR không tự đăng ký được.
+      const userRole = (role === 'PRINTER') ? 'PRINTER' : 'SELLER';
       const user = await User.create({
         name,
         email: email.toLowerCase().trim(),
@@ -199,13 +215,20 @@ class AuthController {
         return res.status(400).json({ error: 'Vui lòng nhập đầy đủ email và mật khẩu.' });
       }
 
-      const user = await User.findOne({ email: email.toLowerCase().trim() });
-      if (!user) {
-        return res.status(400).json({ error: 'Email hoặc mật khẩu không chính xác.' });
+      if (typeof email !== 'string' || typeof password !== 'string') {
+        return res.status(400).json({ error: 'Dữ liệu không hợp lệ.' });
       }
 
-      if (user.password && user.password !== password) {
-        return res.status(400).json({ error: 'Mật khẩu không chính xác.' });
+      const user = await User.findOne({ email: email.toLowerCase().trim() });
+      // Tài khoản không có mật khẩu (tạo qua Google hoặc mật khẩu mặc định đã bị vô hiệu) không đăng nhập bằng mật khẩu được.
+      const { ok, needsRehash } = await verifyPassword(password, user ? user.password : null);
+      if (!user || !ok) {
+        console.warn(`[LOGIN FAILED] ${maskEmail(email)} ip=${req.ip}`);
+        return res.status(400).json({ error: 'Email hoặc mật khẩu không chính xác.' });
+      }
+      if (needsRehash) {
+        user.password = password; // hook pre('save') băm lại
+        await user.save();
       }
 
       const token = jwt.sign(
@@ -256,20 +279,24 @@ class AuthController {
         return res.status(401).json({ error: 'Chưa đăng nhập.' });
       }
 
-      const { name, workshop_name, phone, address, description, role } = req.body;
+      const { name, workshop_name, phone, address, description } = req.body;
+      const fields = { name, workshop_name, phone, address, description };
+      for (const [k, v] of Object.entries(fields)) {
+        if (v !== undefined && v !== null && typeof v !== 'string') {
+          return res.status(400).json({ error: `Trường ${k} không hợp lệ.` });
+        }
+      }
       const user = await User.findById(req.user._id);
       if (!user) {
         return res.status(404).json({ error: 'Không tìm thấy người dùng.' });
       }
 
       if (name) user.name = name.trim();
-      if (workshop_name !== undefined) user.workshop_name = workshop_name.trim();
-      if (phone !== undefined) user.phone = phone.trim();
-      if (address !== undefined) user.address = address.trim();
-      if (description !== undefined) user.description = description.trim();
-      if (role && ['PRINTER', 'SELLER'].includes(role)) {
-        user.role = role;
-      }
+      if (workshop_name != null) user.workshop_name = workshop_name.trim();
+      if (phone != null) user.phone = phone.trim();
+      if (address != null) user.address = address.trim();
+      if (description != null) user.description = description.trim();
+      // Vai trò không đổi được qua hồ sơ; việc cấp quyền do quản trị xưởng in thực hiện.
 
       await user.save();
 
@@ -287,7 +314,7 @@ class AuthController {
         );
       }
 
-      console.log(`[PROFILE UPDATE] User ${user.email} updated profile. Workshop: ${user.workshop_name}, Role: ${user.role}`);
+      console.log(`[PROFILE UPDATE] User ${user._id} updated profile. Role: ${user.role}`);
 
       res.json({
         message: 'Cập nhật thông tin thành công.',
@@ -305,7 +332,7 @@ class AuthController {
       });
     } catch (err) {
       console.error('[PROFILE UPDATE ERROR]', err);
-      res.status(500).json({ error: 'Lỗi cập nhật thông tin: ' + err.message });
+      res.status(500).json({ error: 'Lỗi cập nhật thông tin.' });
     }
   }
 }

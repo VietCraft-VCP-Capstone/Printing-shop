@@ -19,9 +19,10 @@ async function connectDB() {
       serverSelectionTimeoutMS: 10000,
       connectTimeoutMS: 10000
     });
-    console.log('Connected to MongoDB Atlas (database: printing) successfully.');
+    console.log(`Connected to MongoDB (database: ${process.env.MONGO_DB_NAME || 'printing'}) successfully.`);
     await seedBlanksIfEmpty();
     await seedUsersIfEmpty();
+    await secureExistingData();
   } catch (err) {
     console.error('MongoDB connection error:', err);
     process.exit(1);
@@ -32,36 +33,21 @@ async function seedUsersIfEmpty() {
   try {
     const User = require('../models/user.model');
 
-    // Seed default Admin
-    let admin = await User.findOne({ email: 'admin@vietcraft.print' });
-    if (!admin) {
-      await User.create({
-        email: 'admin@vietcraft.print',
-        name: 'Quản Trị Viên Xưởng In',
-        password: '123456',
-        role: 'ADMIN',
-        avatar: ''
-      });
-      console.log('Seeded default Admin: admin@vietcraft.print / 123456');
-    } else if (!admin.password) {
-      admin.password = '123456';
-      await admin.save();
-    }
-
-    // Seed default Printer Workshop
+    // Không seed tài khoản có mật khẩu cố định. Tài khoản quản trị tạo bằng:
+    //   node scripts/set-password.js <email> [ADMIN|PRINTER|SELLER]
+    // Xưởng mặc định (dùng để gán đơn/phôi cũ) không có mật khẩu, chỉ đăng nhập được khi đặt mật khẩu bằng script trên.
     let printer = await User.findOne({ email: 'printer@vietcraft.print' });
     if (!printer) {
       printer = await User.create({
         email: 'printer@vietcraft.print',
         name: 'Chủ Xưởng VietCraft Direct',
         workshop_name: 'Xưởng In VietCraft Direct Hub',
-        password: '123456',
         role: 'PRINTER',
         phone: '0908889999',
         address: 'Khu Công Nghệ Cao, TP. Thủ Đức, TP. HCM',
         description: 'Xưởng in chính hãng VietCraft, công nghệ in Direct-to-Garment hiện đại.'
       });
-      console.log('Seeded default Printer: printer@vietcraft.print / 123456');
+      console.log('Seeded default Printer workshop (no password).');
     }
 
     // Migrate any legacy roles to PRINTER
@@ -83,41 +69,50 @@ async function seedUsersIfEmpty() {
         { $set: { printer_id: printer._id.toString(), printer_name: printer.workshop_name || printer.name } }
       );
     }
-
-    // Seed default Seller
-    let seller = await User.findOne({ email: 'seller@vietcraft.vn' });
-    if (!seller) {
-      seller = await User.create({
-        email: 'seller@vietcraft.vn',
-        name: 'Seller Đối Tác POD Demo',
-        password: '123456',
-        role: 'SELLER',
-        phone: '0901234567'
-      });
-      console.log('Seeded default Seller: seller@vietcraft.vn / 123456');
-    }
-
-    // Seed default Partnership
-    const Partnership = require('../models/partnership.model');
-    let demoPartnership = await Partnership.findOne({ seller_id: seller._id, printer_id: printer._id });
-    if (!demoPartnership) {
-      await Partnership.create({
-        printer_id: printer._id,
-        printer_name: printer.workshop_name || printer.name,
-        printer_api_url: process.env.PRINTER_PUBLIC_API_URL || 'http://localhost:8880',
-        seller_id: seller._id,
-        seller_name: seller.name,
-        seller_email: seller.email,
-        shop_name: 'VietCraft Custom T-Shirt Studio',
-        status: 'ACCEPTED',
-        api_key: 'psk_live_demo_vietcraft_2026',
-        notes: 'Thỏa thuận hợp tác sản xuất phôi POD mặc định cho đối tác VietCraft.',
-        accepted_at: new Date()
-      });
-      console.log('Seeded demo Partnership with API Key: psk_live_demo_vietcraft_2026');
-    }
   } catch (err) {
     console.error('Seeding users error:', err);
+  }
+}
+
+/**
+ * Chạy mỗi lần khởi động, idempotent:
+ *  - mật khẩu mặc định từng seed (123456, password123, ...) bị gỡ: tài khoản phải đặt lại bằng scripts/set-password.js
+ *  - mật khẩu còn lưu chữ thường được băm bcrypt
+ *  - khóa đối tác demo hard-code bị thu hồi
+ */
+async function secureExistingData() {
+  try {
+    const User = require('../models/user.model');
+    const Partnership = require('../models/partnership.model');
+    const { KNOWN_DEFAULT_PASSWORDS, isHashed, hashPassword } = require('../utils/security');
+    const { REVOKED_KEYS } = require('../middleware/partner-key.middleware');
+
+    const users = await User.find({ password: { $exists: true, $nin: [null, ''] } }).select('_id password').lean();
+    let disabled = 0;
+    let hashed = 0;
+    for (const u of users) {
+      if (isHashed(u.password)) continue;
+      if (KNOWN_DEFAULT_PASSWORDS.has(u.password)) {
+        await User.updateOne({ _id: u._id }, { $unset: { password: 1 } });
+        disabled += 1;
+      } else {
+        await User.updateOne({ _id: u._id }, { $set: { password: await hashPassword(u.password) } });
+        hashed += 1;
+      }
+    }
+    if (disabled || hashed) {
+      console.warn(`[SECURITY MIGRATION] Gỡ ${disabled} mật khẩu mặc định, băm ${hashed} mật khẩu chữ thường.`);
+    }
+
+    const revoked = await Partnership.updateMany(
+      { api_key: { $in: [...REVOKED_KEYS] } },
+      { $unset: { api_key: 1 }, $set: { status: 'REJECTED', rejection_reason: 'Khóa demo đã bị thu hồi vì lý do bảo mật.' } }
+    );
+    if (revoked.modifiedCount) {
+      console.warn(`[SECURITY MIGRATION] Thu hồi ${revoked.modifiedCount} khóa đối tác demo.`);
+    }
+  } catch (err) {
+    console.error('Security migration error:', err);
   }
 }
 
