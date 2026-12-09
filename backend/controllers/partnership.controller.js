@@ -1,6 +1,8 @@
 const crypto = require('crypto');
 const Partnership = require('../models/partnership.model');
 const User = require('../models/user.model');
+const { verifyPassword, maskEmail } = require('../utils/security');
+const { REVOKED_KEYS } = require('../middleware/partner-key.middleware');
 
 class PartnershipController {
   // Lấy danh sách các xưởng in đang hoạt động để Seller chọn gửi yêu cầu
@@ -101,7 +103,7 @@ class PartnershipController {
       res.status(201).json({ message: 'Gửi yêu cầu hợp tác thành công!', partnership });
     } catch (err) {
       console.error('[PARTNERSHIP] Lỗi gửi yêu cầu hợp tác:', err.message);
-      res.status(500).json({ error: err.message || 'Lỗi gửi yêu cầu hợp tác.' });
+      res.status(500).json({ error: 'Lỗi gửi yêu cầu hợp tác.' });
     }
   }
 
@@ -147,6 +149,10 @@ class PartnershipController {
       if (!partnership) {
         return res.status(404).json({ error: 'Không tìm thấy thỏa thuận hợp tác.' });
       }
+      // Xưởng chỉ duyệt được thỏa thuận gửi tới chính xưởng mình.
+      if (req.user.role === 'PRINTER' && String(partnership.printer_id) !== String(req.user._id)) {
+        return res.status(403).json({ error: 'Bạn không có quyền duyệt thỏa thuận của xưởng khác.' });
+      }
 
       partnership.status = status;
       if (status === 'ACCEPTED') {
@@ -169,7 +175,7 @@ class PartnershipController {
       });
     } catch (err) {
       console.error('[PARTNERSHIP] Lỗi cập nhật trạng thái:', err.message);
-      res.status(500).json({ error: err.message || 'Lỗi cập nhật thỏa thuận.' });
+      res.status(500).json({ error: 'Lỗi cập nhật thỏa thuận.' });
     }
   }
 
@@ -187,6 +193,12 @@ class PartnershipController {
       }
 
       const cleanApiKey = String(api_key).trim();
+      const genericFail = () => res.status(401).json({
+        error: 'Thông tin xác thực với xưởng in không chính xác (API Key, email hoặc mật khẩu). Vui lòng kiểm tra lại trên Cổng Printing Shop.'
+      });
+      if (REVOKED_KEYS.has(cleanApiKey)) {
+        return genericFail();
+      }
 
       // Kiểm tra thỏa thuận hợp tác và API Key
       const partnership = await Partnership.findOne({
@@ -207,25 +219,20 @@ class PartnershipController {
         });
       }
 
-      // Nếu có cung cấp email, kiểm tra xem có khớp với tài khoản Seller sở hữu API Key này không
-      if (email) {
-        const cleanEmail = String(email).toLowerCase().trim();
-        if (sellerUser.email.toLowerCase() !== cleanEmail) {
-          return res.status(403).json({ 
-            error: `Khóa API này thuộc về tài khoản Seller "${sellerUser.email}", không khớp với Email "${cleanEmail}" bạn vừa nhập.` 
-          });
-        }
+      // Email bắt buộc và phải là chủ của API Key. Không đưa email thật vào thông báo lỗi.
+      const cleanEmail = typeof email === 'string' ? email.toLowerCase().trim() : '';
+      if (!cleanEmail || String(sellerUser.email).toLowerCase() !== cleanEmail) {
+        console.warn(`[PARTNERSHIP VERIFY] email mismatch for partnership ${partnership._id} ip=${req.ip}`);
+        return genericFail();
       }
 
-      // Xác thực mật khẩu:
-      // - Nếu tài khoản đăng nhập qua Google (hoặc không có password đặt sẵn), bỏ qua kiểm tra mật khẩu.
-      // - Nếu tài khoản có password và người dùng nhập password, xác thực xem có khớp không.
-      const isGoogleAccount = Boolean(sellerUser.google_id || !sellerUser.password);
-      if (!isGoogleAccount && sellerUser.password) {
-        if (password && sellerUser.password !== password) {
-          return res.status(401).json({ 
-            error: 'Mật khẩu tài khoản Printing Shop không chính xác.' 
-          });
+      // Tài khoản có mật khẩu: bắt buộc gửi đúng mật khẩu.
+      // Tài khoản Google (không có mật khẩu): xác thực bằng API Key bí mật + email chủ sở hữu.
+      if (sellerUser.password) {
+        const { ok } = await verifyPassword(typeof password === 'string' ? password : '', sellerUser.password);
+        if (!ok) {
+          console.warn(`[PARTNERSHIP VERIFY] wrong password for ${maskEmail(cleanEmail)} ip=${req.ip}`);
+          return genericFail();
         }
       }
 
@@ -248,7 +255,7 @@ class PartnershipController {
       });
     } catch (err) {
       console.error('[PARTNERSHIP VERIFY ERROR]', err.message);
-      res.status(500).json({ error: 'Lỗi hệ thống khi xác thực tài khoản với xưởng in: ' + err.message });
+      res.status(500).json({ error: 'Lỗi hệ thống khi xác thực tài khoản với xưởng in.' });
     }
   }
 }

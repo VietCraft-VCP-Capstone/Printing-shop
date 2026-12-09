@@ -1,11 +1,14 @@
 const express = require('express');
 const PartnershipController = require('../controllers/partnership.controller');
 const { authenticate, requireRole } = require('../middleware/auth.middleware');
+const { rateLimit, byIp } = require('../utils/security');
+
+const verifyLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 20, keys: [byIp] });
 
 const router = express.Router();
 
 // 1. Endpoint công khai/đối tác cho VietCraft gọi xác thực
-router.post('/verify-seller', PartnershipController.verifySellerConnection);
+router.post('/verify-seller', verifyLimiter, PartnershipController.verifySellerConnection);
 
 // 2. Danh sách xưởng in khả dụng (cho Seller xem và gửi yêu cầu)
 router.get('/printers', authenticate, PartnershipController.getAvailablePrinters);

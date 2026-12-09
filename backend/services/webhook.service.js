@@ -1,6 +1,9 @@
 const crypto = require('crypto');
 const vietcraftBE = process.env.VIETCRAFT_BE_URL || 'http://localhost:8080';
-const webhookSecret = process.env.PRINTER_WEBHOOK_SECRET || process.env.VIETCRAFT_WEBHOOK_SECRET || 'vietcraft_hmac_webhook_secret_key_2026';
+const webhookSecret = process.env.PRINTER_WEBHOOK_SECRET || process.env.VIETCRAFT_WEBHOOK_SECRET || '';
+if (!webhookSecret) {
+  console.error('CRITICAL: PRINTER_WEBHOOK_SECRET chưa cấu hình, webhook gửi về VietCraft sẽ bị bỏ qua.');
+}
 
 // Lazy loader for node-fetch@2 (which is CommonJS compatible, or we can use dynamic import for ESM node-fetch)
 const getFetch = async () => {
@@ -11,6 +14,9 @@ const getFetch = async () => {
 class WebhookService {
   static async sendStatusUpdate(orderCode, vietcraftOrderId, status, rejectionReason) {
     try {
+      if (!webhookSecret) {
+        return { success: false, error: 'PRINTER_WEBHOOK_SECRET is not configured' };
+      }
       const fetch = await getFetch();
       const payload = {
         order_code: orderCode,
@@ -44,6 +50,9 @@ class WebhookService {
 
   static async sendTrackingInfo(orderCode, vietcraftOrderId, carrier, trackingNumber) {
     try {
+      if (!webhookSecret) {
+        return { success: false, error: 'PRINTER_WEBHOOK_SECRET is not configured' };
+      }
       const fetch = await getFetch();
       const payload = {
         order_code: orderCode,

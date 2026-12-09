@@ -10,8 +10,8 @@ const router = express.Router();
 router.get('/', optionalAuthenticate, BlankController.getAllBlanks);
 router.get('/:id', BlankController.getBlankById);
 
-// Upload ảnh phôi từ máy tính
-router.post('/upload', optionalAuthenticate, upload.single('image'), BlankController.uploadImage);
+// Upload ảnh phôi từ máy tính (chỉ tài khoản xưởng in; kiểm tra nội dung file thật)
+router.post('/upload', authenticate, requireRole(['PRINTER', 'ADMIN', 'OPERATOR']), upload.single('image'), upload.verifyMagic, BlankController.uploadImage);
 
 // Tách nền tự động để xưởng xác nhận vùng phôi (đặt trước '/:id')
 router.post('/mask-preview', authenticate, requireRole(['PRINTER', 'ADMIN']), BlankController.previewMask);
