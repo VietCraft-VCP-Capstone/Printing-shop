@@ -5,31 +5,28 @@ const User = require('../models/user.model');
 const fs = require('fs');
 const { isCloudinaryEnabled, uploadToCloudinary } = require('../services/cloudinary.service');
 const { generateMask, MaskError } = require('../services/blank-mask.service');
+const { resolvePartnerKey } = require('../middleware/partner-key.middleware');
 
 class BlankController {
   static async getAllBlanks(req, res) {
     try {
       const apiKey = req.headers['x-api-key'] || req.query.api_key;
-      let filter = req.query.all === '1' ? {} : { is_active: { $ne: false } };
+      // ?all=1 (gồm cả phôi đã ẩn) chỉ dành cho tài khoản xưởng in.
+      const canSeeInactive = Boolean(req.user && ['PRINTER', 'ADMIN', 'OPERATOR'].includes(req.user.role));
+      let filter = (req.query.all === '1' && canSeeInactive) ? {} : { is_active: { $ne: false } };
       let printerInfo = {
         printer_id: 'vietcraft-direct',
         printer_name: 'Xưởng In VietCraft Direct Hub'
       };
 
       if (apiKey) {
-        // Truong hop 1: Goi tu VietCraft voi API Key
-        if (process.env.PRINTING_SHOP_API_KEY && String(apiKey).trim() === process.env.PRINTING_SHOP_API_KEY.trim()) {
-          // Master API Key tu he thong VietCraft
-          printerInfo = {
-            printer_id: 'vietcraft-direct',
-            printer_name: 'Xưởng In VietCraft Direct Hub'
-          };
-        } else {
-          const partnership = await Partnership.findOne({ api_key: String(apiKey).trim(), status: 'ACCEPTED' })
-            .populate('printer_id', 'name workshop_name');
-          if (!partnership) {
-            return res.status(401).json({ error: 'API Key đối tác không hợp lệ hoặc chưa được duyệt.' });
-          }
+        // Truong hop 1: Goi tu VietCraft voi API Key (khóa hệ thống hoặc khóa đối tác)
+        const partner = await resolvePartnerKey(String(apiKey));
+        if (!partner) {
+          return res.status(401).json({ error: 'API Key đối tác không hợp lệ hoặc chưa được duyệt.' });
+        }
+        if (partner.kind === 'partnership') {
+          const partnership = partner.partnership;
           const pId = partnership.printer_id?._id?.toString() || partnership.printer_id?.toString();
           filter.$or = [
             { printer_id: pId },
@@ -74,7 +71,8 @@ class BlankController {
 
       res.json(enrichedBlanks);
     } catch (err) {
-      res.status(500).json({ error: err.message });
+      console.error('[ERROR]', req.method, req.originalUrl, err.message);
+      res.status(500).json({ error: 'Đã xảy ra lỗi máy chủ.' });
     }
   }
 
@@ -84,7 +82,8 @@ class BlankController {
       if (!blank) return res.status(404).json({ error: 'Không tìm thấy phôi.' });
       res.json(blank);
     } catch (err) {
-      res.status(500).json({ error: err.message });
+      console.error('[ERROR]', req.method, req.originalUrl, err.message);
+      res.status(500).json({ error: 'Đã xảy ra lỗi máy chủ.' });
     }
   }
 
@@ -131,7 +130,8 @@ class BlankController {
         mimetype: req.file.mimetype
       });
     } catch (err) {
-      res.status(500).json({ error: err.message });
+      console.error('[ERROR]', req.method, req.originalUrl, err.message);
+      res.status(500).json({ error: 'Đã xảy ra lỗi máy chủ.' });
     }
   }
 
@@ -173,7 +173,9 @@ class BlankController {
         }
       }
 
-      const updated = await Blank.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
+      // Không cho đổi chủ sở hữu phôi qua body.
+      const { printer_id: _pid, printer_name: _pname, _id: _ignoredId, ...changes } = req.body || {};
+      const updated = await Blank.findByIdAndUpdate(req.params.id, changes, { returnDocument: 'after', runValidators: true });
       res.json(updated);
     } catch (err) {
       res.status(400).json({ error: err.message });
@@ -202,7 +204,8 @@ class BlankController {
       await Blank.findByIdAndDelete(req.params.id);
       res.json({ message: 'Đã xóa phôi.' });
     } catch (err) {
-      res.status(500).json({ error: err.message });
+      console.error('[ERROR]', req.method, req.originalUrl, err.message);
+      res.status(500).json({ error: 'Đã xảy ra lỗi máy chủ.' });
     }
   }
 }

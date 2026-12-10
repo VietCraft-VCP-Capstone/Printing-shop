@@ -8,7 +8,7 @@ async function filterRefundsForUser(user, rawList) {
   const myOrders = await PrintOrder.find({
     $or: [
       { printer_id: pId },
-      ...(user.email === 'printer@vietcraft.print' || !user.printer_id ? [{ printer_id: { $exists: false } }, { printer_id: null }] : [])
+      ...(user.email === 'printer@vietcraft.print' || user.role === 'ADMIN' ? [{ printer_id: { $exists: false } }, { printer_id: null }] : [])
     ]
   }).select('order_code').lean();
   const myCodes = new Set(myOrders.map(o => o.order_code));
@@ -48,39 +48,48 @@ class OrderController {
       const orders = await PrintOrder.find(filter).sort({ createdAt: -1 });
       res.json(orders);
     } catch (err) {
-      res.status(500).json({ error: err.message });
+      console.error('[ERROR]', req.method, req.originalUrl, err.message);
+      res.status(500).json({ error: 'Đã xảy ra lỗi máy chủ.' });
     }
   }
 
   static async receiveOrder(req, res) {
     try {
-      const orderData = req.body;
-      const apiKey = req.headers['x-api-key'] || req.body.api_key;
-      
+      const orderData = req.body || {};
+      if (typeof orderData.order_code !== 'string' || !orderData.order_code.trim()) {
+        return res.status(400).json({ error: 'Thiếu order_code.' });
+      }
+
       const existing = await PrintOrder.findOne({ order_code: orderData.order_code });
       if (existing) {
         return res.status(200).json({ message: 'Order already dispatched', order: existing });
       }
 
-      let printer_id = orderData.printer_id || null;
-      let printer_name = orderData.printer_name || null;
+      const User = require('../models/user.model');
+      let printer_id = null;
+      let printer_name = null;
 
-      if (apiKey) {
-        const Partnership = require('../models/partnership.model');
-        const partnership = await Partnership.findOne({ api_key: String(apiKey).trim(), status: 'ACCEPTED' })
-          .populate('printer_id', 'name workshop_name');
-        if (partnership) {
-          printer_id = partnership.printer_id?._id?.toString() || partnership.printer_id?.toString();
-          printer_name = partnership.printer_name || partnership.printer_id?.workshop_name || partnership.printer_id?.name;
+      if (req.partner && req.partner.kind === 'partnership') {
+        // Khóa đối tác: xưởng luôn là xưởng của thỏa thuận, không lấy từ body.
+        const partnership = req.partner.partnership;
+        printer_id = partnership.printer_id?._id?.toString() || partnership.printer_id?.toString();
+        printer_name = partnership.printer_name || partnership.printer_id?.workshop_name || partnership.printer_id?.name;
+      } else {
+        // Khóa hệ thống của VietCraft: chấp nhận printer_id trong body nếu là xưởng có thật.
+        if (orderData.printer_id && /^[a-f0-9]{24}$/i.test(String(orderData.printer_id))) {
+          const p = await User.findOne({ _id: String(orderData.printer_id), role: { $in: ['PRINTER', 'ADMIN'] } })
+            .select('_id name workshop_name').lean();
+          if (p) {
+            printer_id = p._id.toString();
+            printer_name = p.workshop_name || p.name;
+          }
         }
-      }
-
-      if (!printer_id) {
-        const User = require('../models/user.model');
-        const defaultPrinter = await User.findOne({ role: { $in: ['PRINTER', 'ADMIN'] } }).select('_id name workshop_name').lean();
-        if (defaultPrinter) {
-          printer_id = defaultPrinter._id.toString();
-          printer_name = defaultPrinter.workshop_name || defaultPrinter.name;
+        if (!printer_id) {
+          const defaultPrinter = await User.findOne({ role: { $in: ['PRINTER', 'ADMIN'] } }).select('_id name workshop_name').lean();
+          if (defaultPrinter) {
+            printer_id = defaultPrinter._id.toString();
+            printer_name = defaultPrinter.workshop_name || defaultPrinter.name;
+          }
         }
       }
 
@@ -131,7 +140,7 @@ class OrderController {
       const order = await PrintOrder.findByIdAndUpdate(
         orderId, 
         updateData, 
-        { new: true }
+        { returnDocument: 'after' }
       );
 
       console.log(`[STATUS UPDATE] Order ${order.order_code} status changed to ${status}`);
@@ -157,7 +166,8 @@ class OrderController {
         return res.status(202).json({ accepted: true, printing_order_id: null, refund_request_id });
       }
       return res.status(202).json({ accepted: true, printing_order_id: order._id, refund_request_id });
-    } catch (err) { return res.status(500).json({ error: err.message }); }
+    } catch (err) { return console.error('[ERROR]', req.method, req.originalUrl, err.message);
+      res.status(500).json({ error: 'Đã xảy ra lỗi máy chủ.' }); }
   }
 
   static async getRefundRequests(req, res) {
@@ -195,7 +205,8 @@ class OrderController {
         storage: 'local'
       });
     } catch (err) {
-      res.status(500).json({ error: err.message });
+      console.error('[ERROR]', req.method, req.originalUrl, err.message);
+      res.status(500).json({ error: 'Đã xảy ra lỗi máy chủ.' });
     }
   }
 
@@ -256,7 +267,7 @@ class OrderController {
           tracking_number: trackingNumber,
           shipped_at: new Date()
         },
-        { new: true }
+        { returnDocument: 'after' }
       );
 
       console.log(`[SHIPPING DELEGATION] Order ${order.order_code} shipped via ${carrier} with tracking: ${trackingNumber}`);

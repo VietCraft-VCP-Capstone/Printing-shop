@@ -1,5 +1,7 @@
 import { useEffect, useState, useRef } from 'react';
 import axios from 'axios';
+
+const SHOW_DEV_LOGIN = import.meta.env.DEV && import.meta.env.VITE_ENABLE_DEV_LOGIN === '1';
 import { Printer, ShieldAlert, Loader2, KeyRound, Mail, LogIn, UserPlus, User } from 'lucide-react';
 
 interface LoginPageProps {
@@ -77,6 +79,10 @@ export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
     e.preventDefault();
     if (password !== confirmPassword) {
       setError('Mật khẩu nhập lại không khớp.');
+      return;
+    }
+    if (password.length < 8 || !/[A-Za-z]/.test(password) || !/\d/.test(password)) {
+      setError('Mật khẩu phải có ít nhất 8 ký tự, gồm cả chữ và số.');
       return;
     }
     setLoading(true);
@@ -268,7 +274,7 @@ export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
                   value={password}
                   onChange={e => setPassword(e.target.value)}
                   className="w-full bg-slate-50 border border-slate-200 rounded-xl pl-10 pr-3 py-2.5 text-slate-800 placeholder-slate-400 focus:bg-white focus:outline-none focus:border-violet-600 font-medium"
-                  placeholder="Nhập mật khẩu mới..."
+                  placeholder="Ít nhất 8 ký tự, gồm chữ và số"
                   required
                 />
               </div>
@@ -441,7 +447,8 @@ export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
           </div>
         )}
 
-        {/* QUICK TEST LOGIN SHORTCUTS */}
+        {/* QUICK TEST LOGIN SHORTCUTS: chỉ hiện khi build dev với VITE_ENABLE_DEV_LOGIN=1 (backend cũng phải bật ENABLE_DEV_LOGIN) */}
+        {SHOW_DEV_LOGIN && (
         <div className="pt-2 border-t border-slate-100">
           <span className="text-[11px] font-bold text-slate-500 block mb-2 text-center">
             ⚡ Đăng nhập nhanh tài khoản thử nghiệm:
@@ -465,6 +472,7 @@ export default function LoginPage({ onLoginSuccess }: LoginPageProps) {
             </button>
           </div>
         </div>
+        )}
 
         <div className="pt-2 text-center border-t border-slate-100">
           <span className="text-[10px] text-slate-400 uppercase tracking-widest font-bold">

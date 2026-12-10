@@ -2,9 +2,12 @@ const vietcraftBE = process.env.VIETCRAFT_BE_URL || 'http://localhost:8080';
 const getFetch = async () => (await import('node-fetch')).default;
 
 function getAuthHeaders() {
-  const apiKey = process.env.VIETCRAFT_REFUND_API_KEY || '57776a7b504eb0b013ba66fca353166e29c1890dca8a6a4ad3df999a1ed83400';
+  const apiKey = process.env.VIETCRAFT_REFUND_API_KEY || '';
   const printerId = process.env.PRINTER_REFUND_PRINTER_ID || 'PRINTER_SHOP';
   const secret = process.env.VIETCRAFT_REFUND_PRINTER_SECRET || apiKey;
+  if (!apiKey) {
+    throw new Error('VIETCRAFT_REFUND_API_KEY chưa cấu hình.');
+  }
   return {
     'x-vietcraft-refund-key': apiKey,
     'x-printer-id': printerId,
